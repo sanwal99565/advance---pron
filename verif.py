@@ -454,8 +454,10 @@ You'll receive unique join link within few minutes.
         
         return True
     
-    def verify_payment(self, user_id, admin_id):
-        """Verify payment and send unique invite link"""
+    def verify_payment(self, user_id, admin_id, skip_proof=False):
+        """Verify payment and send unique invite link.
+        skip_proof=True rakhein jab payment PROOF channel + broadcast baad me
+        (user ka screenshot aane par) bhejna ho — jaise Auto-Pay flow me."""
         user_id = str(user_id)
         
         if user_id not in self.pending:
@@ -578,11 +580,12 @@ You'll receive unique join link within few minutes.
             }
             sales_data.append(sale_record)
 
-            # Send proof to proof channel
-            proof_channel = settings.get('proof_channel_id', '')
-            if proof_channel and pending_data.get('screenshot_file_id'):
-                user_name = pending_data.get('first_name', 'N/A')
-                proof_caption = f"""
+            if not skip_proof:
+                # Send proof to proof channel
+                proof_channel = settings.get('proof_channel_id', '')
+                if proof_channel and pending_data.get('screenshot_file_id'):
+                    user_name = pending_data.get('first_name', 'N/A')
+                    proof_caption = f"""
 ✅ <b>PAYMENT PROOF VERIFIED</b>
 
 👤 <b>Name:</b> {user_name}
@@ -591,27 +594,27 @@ You'll receive unique join link within few minutes.
 💰 <b>Amount:</b> ₹{plan['amount']}
 🧾 <b>Order #:</b> {order_num}
 ⏰ <b>Date:</b> {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-                """
+                    """
+                    try:
+                        self.bot.send_photo(
+                            proof_channel,
+                            photo=pending_data['screenshot_file_id'],
+                            caption=proof_caption,
+                            parse_mode="HTML"
+                        )
+                    except Exception as e:
+                        logger.error(f"Proof channel error: {e}")
+
+                # ---- Broadcast purchase proof to ALL users (auto-delete after 12h) ----
                 try:
-                    self.bot.send_photo(
-                        proof_channel,
-                        photo=pending_data['screenshot_file_id'],
-                        caption=proof_caption,
-                        parse_mode="HTML"
+                    self._broadcast_purchase_proof(
+                        user_id=user_id,
+                        plan=plan,
+                        order_num=order_num,
+                        screenshot_file_id=pending_data.get('screenshot_file_id', ''),
                     )
                 except Exception as e:
-                    logger.error(f"Proof channel error: {e}")
-
-            # ---- Broadcast purchase proof to ALL users (auto-delete after 12h) ----
-            try:
-                self._broadcast_purchase_proof(
-                    user_id=user_id,
-                    plan=plan,
-                    order_num=order_num,
-                    screenshot_file_id=pending_data.get('screenshot_file_id', ''),
-                )
-            except Exception as e:
-                logger.error(f"Purchase proof broadcast error: {type(e).__name__}: {e}")
+                    logger.error(f"Purchase proof broadcast error: {type(e).__name__}: {e}")
 
             # Update user data to mark as premium
             if user_id in users_data:

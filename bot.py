@@ -1343,11 +1343,13 @@ def handle_plan_selection(call):
             pass
 
 # ==================== AUTO-PAY GATEWAY (pay2 / gateway.anujbots.in) ====================
-# Toggle ON hone par: gateway se QR banta hai aur autoverify.php se payment
-# AUTO verify hota hai (koi screenshot / admin approve nahi). Toggle OFF par purana
-# manual UPI + screenshot flow chalta rehta hai.
+# Toggle ON hone par: gateway se QR banta hai aur autoverify.php se payment AUTO
+# verify hota hai. PAID hone par user se payment PROOF (screenshot) maanga jata hai,
+# aur proof milne ke BAAD hi join link/access diya jata hai (+ proof channel + broadcast).
+# Toggle OFF par purana manual UPI + screenshot + admin-approve flow chalta rehta hai.
 _AUTOPAY_PROCESSED = set()   # delivered order_ids (double-delivery guard)
 _AUTOPAY_LOCK = threading.Lock()
+_autopay_awaiting_proof = {}  # user_id -> {plan_type, plan_name, amount, order_number, utr}
 
 def _autopay_base_url():
     base = str(settings.get('autopay_base_url') or "https://gateway.anujbots.in/").strip()
@@ -1422,40 +1424,110 @@ def _autopay_expire(chat_id, user_id, order_id, order_num):
     except Exception as e:
         logging.error(f"autopay expire error: {type(e).__name__}: {e}")
 
-def _autopay_deliver(chat_id, user_id, order_id, verify_data):
-    """Gateway PAID confirm hone par access auto-deliver karo (verif.verify_payment reuse)."""
+def _autopay_handle_proof_screenshot(message):
+    """Auto-Pay ke baad user ka payment screenshot → proof channel + auto broadcast."""
+    user_id_str = str(message.from_user.id)
+    rec = _autopay_awaiting_proof.pop(user_id_str, None)
+    if not rec:
+        return False
+    photo = message.photo[-1]
+    file_id = photo.file_id
+    plan = config.PLANS.get(rec.get('plan_type')) or {
+        'name': rec.get('plan_name', 'Premium'),
+        'amount': rec.get('amount', ''),
+    }
+    order_num = rec.get('order_number', 'N/A')
+
+    # 1. Proof channel par bhejo
+    proof_channel = settings.get('proof_channel_id', '')
+    if proof_channel:
+        caption = f"""
+✅ <b>PAYMENT PROOF (AUTO-VERIFIED)</b>
+
+👤 <b>Name:</b> {_html_escape(message.from_user.first_name or 'N/A')}
+🆔 <b>User ID:</b> <code>{user_id_str}</code>
+📅 <b>Plan:</b> {_html_escape(str(plan.get('name', 'Premium')))}
+💰 <b>Amount:</b> ₹{plan.get('amount', rec.get('amount', ''))}
+🧾 <b>Order #:</b> {order_num}
+🔗 <b>UTR:</b> <code>{_html_escape(str(rec.get('utr') or '-'))}</code>
+⚡ <b>Mode:</b> Auto-Pay (Gateway)
+⏰ <b>Date:</b> {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        """
+        try:
+            bot.send_photo(proof_channel, photo=file_id, caption=caption, parse_mode="HTML")
+        except Exception as e:
+            logging.error(f"autopay proof channel error: {type(e).__name__}: {e}")
+
+    # 2. Ab JOIN LINK bhejo (access) — proof milne ke baad hi.
+    pend = pending_verifications.get(user_id_str)
+    if pend:
+        pend['screenshot_file_id'] = file_id  # sale record me proof save ho jaye
+    admin_id = (settings.get('admin_ids') or ["AUTO"])[0]
+    success, msg = verif.verify_payment(user_id_str, admin_id, skip_proof=True)
+
+    # 3. Auto broadcast sab users ko
     try:
-        if str(user_id) not in pending_verifications:
-            return
-        admin_id = (settings.get('admin_ids') or ["AUTO"])[0]
-        success, msg = verif.verify_payment(str(user_id), admin_id)
-        if success:
-            utr = verify_data.get('utr', '')
-            amt = verify_data.get('amount', '')
-            note = (
-                "✅ <b>AUTO PAYMENT VERIFIED</b>\n\n"
-                f"Order: <code>{_html_escape(order_id)}</code>\n"
-                f"Amount: <b>₹{_html_escape(str(amt))}</b>"
-                + (f"\nUTR: <code>{_html_escape(str(utr))}</code>" if utr else "")
-            )
-            try:
-                m = bot.send_message(chat_id, note, parse_mode="HTML", protect_content=False)
-                track_msg(chat_id, m.message_id)
-            except Exception:
-                pass
-        else:
-            # Auto-verify ho gaya par link bana nahi — admin ko batao.
-            logging.error(f"autopay deliver: verify_payment failed: {msg}")
-            try:
-                primary_admin = admin_id
-                bot.send_message(primary_admin,
-                                 f"⚠️ <b>Auto-Pay:</b> Order <code>{_html_escape(order_id)}</code> PAID hai "
-                                 f"par access deliver nahi hua: {_html_escape(str(msg))}",
-                                 parse_mode="HTML")
-            except Exception:
-                pass
+        verif._broadcast_purchase_proof(user_id_str, plan, order_num, file_id)
     except Exception as e:
-        logging.error(f"autopay deliver error: {type(e).__name__}: {e}")
+        logging.error(f"autopay proof broadcast error: {type(e).__name__}: {e}")
+
+    # 4. User ko confirm
+    if success:
+        bot.reply_to(
+            message,
+            "✅ <b>Payment proof received!</b>\n"
+            "Aapka join link bhej diya gaya hai — channel me join karein. Dhanyavaad! 🙏",
+            parse_mode="HTML"
+        )
+    else:
+        logging.error(f"autopay proof: verify_payment failed: {msg}")
+        bot.reply_to(
+            message,
+            "⚠️ Proof mil gaya, par join link banane me problem aayi. Admin ko bata diya gaya hai.",
+            parse_mode="HTML"
+        )
+        try:
+            bot.send_message(admin_id,
+                             f"⚠️ <b>Auto-Pay:</b> Order <code>{_html_escape(str(order_num))}</code> "
+                             f"PAID + proof mila, par link fail: {_html_escape(str(msg))}",
+                             parse_mode="HTML")
+        except Exception:
+            pass
+    return True
+
+def _autopay_paid_await_proof(chat_id, user_id, order_id, verify_data, plan_type, order_num):
+    """Gateway PAID confirm hua — ab user se payment PROOF (screenshot) maango.
+    Join link / access tab bhejenge jab user proof bhej dega (uske pehle nahi)."""
+    try:
+        pend = pending_verifications.get(str(user_id))
+        if not pend:
+            return
+        plan_name = (config.PLANS.get(plan_type) or {}).get('name', pend.get('plan', 'Premium'))
+        utr = verify_data.get('utr', '')
+        amt = verify_data.get('amount', pend.get('amount', ''))
+        # Screenshot ka intezaar — link baad me jayega
+        _autopay_awaiting_proof[str(user_id)] = {
+            'plan_type': plan_type,
+            'plan_name': plan_name,
+            'amount': amt,
+            'order_number': order_num,
+            'utr': utr,
+        }
+        note = (
+            "✅ <b>PAYMENT RECEIVED!</b>\n\n"
+            f"Order: <code>{_html_escape(order_id)}</code>\n"
+            f"Amount: <b>₹{_html_escape(str(amt))}</b>"
+            + (f"\nUTR: <code>{_html_escape(str(utr))}</code>" if utr else "")
+            + "\n\n📸 <b>Ab apna payment screenshot PHOTO ke roop me bhejein.</b>\n"
+            "Proof check hone ke baad hi aapka join link bheja jayega."
+        )
+        try:
+            m = bot.send_message(chat_id, note, parse_mode="HTML", protect_content=False)
+            track_msg(chat_id, m.message_id)
+        except Exception:
+            pass
+    except Exception as e:
+        logging.error(f"autopay await proof error: {type(e).__name__}: {e}")
 
 def _autopay_poll_worker(chat_id, user_id, order_id, plan_type, order_num):
     """Har 5 second autoverify.php poll karo — PAID par deliver, EXPIRED par stop (max ~5 min)."""
@@ -1476,7 +1548,7 @@ def _autopay_poll_worker(chat_id, user_id, order_id, plan_type, order_num):
                 if order_id in _AUTOPAY_PROCESSED:
                     return
                 _AUTOPAY_PROCESSED.add(order_id)
-            _autopay_deliver(chat_id, user_id, order_id, data)
+            _autopay_paid_await_proof(chat_id, user_id, order_id, data, plan_type, order_num)
             return
         if status == 'EXPIRED':
             _autopay_expire(chat_id, user_id, order_id, order_num)
@@ -1540,12 +1612,13 @@ def _handle_buy_now_autopay(call, plan_type, plan):
 
 ⚡ <b>AUTO-VERIFY PAYMENT</b>
 Amount: <b>₹{gw_amount}</b>
-Exact amount pay karein. Payment turant auto-verify hoga — <b>koi screenshot nahi chahiye</b>.
+Exact amount pay karein — payment apne aap verify ho jayega.
 
 <b>How to pay:</b>
 1. Neeche <b>Pay via PhonePe / Paytm</b> button dabayein, ya QR scan karein
 2. Exact ₹{gw_amount} pay karein
-3. Payment auto-verify hote hi aapko join link mil jayega
+3. Payment ke baad apna <b>screenshot (PHOTO)</b> bhejein
+4. Proof milne ke baad aapko join link bheja jayega
 
 ⏳ <i>QR sirf 5 minute ke liye valid hai.</i>
     """
@@ -1591,6 +1664,17 @@ def handle_buy_now(call):
         pending_data = pending_verifications[str(user_id)]
         order_num = pending_data.get('order_number', 'N/A')
         screenshot_uploaded = pending_data.get('screenshot_file_id', False)
+
+        # Auto-Pay awaiting proof → order delete NA karo (payment ho chuka hai).
+        # User ko sirf screenshot bhejne ko bolo.
+        if str(user_id) in _autopay_awaiting_proof:
+            bot.answer_callback_query(
+                call.id,
+                "📸 Aapka payment mil chuka hai — apna payment screenshot (PHOTO) bhejein. "
+                "Proof ke baad join link bheja jayega.",
+                show_alert=True
+            )
+            return
 
         if screenshot_uploaded:
             msg = f"""
@@ -1983,6 +2067,21 @@ Aapne payment proof ko <b>File / Document / Video</b> ke roop mein bheja hai.
             # If it was just for file_id, we can return. But if it was a photo, it might be a payment screenshot.
             if message.video or message.document:
                 return
+
+    # 1b. Auto-Pay awaiting proof: galat format (file/video) par warning
+    if (not is_admin(user_id) and user_id_str in _autopay_awaiting_proof
+            and (message.document or message.video)):
+        bot.reply_to(
+            message,
+            "❌ Payment proof <b>PHOTO (image)</b> ke roop me bhejein — File/Video accept nahi hote.",
+            parse_mode="HTML"
+        )
+        return
+
+    # 1c. Auto-Pay: verify ke baad user ka screenshot → proof channel + auto broadcast
+    if message.photo and not is_admin(user_id) and user_id_str in _autopay_awaiting_proof:
+        if _autopay_handle_proof_screenshot(message):
+            return
 
     # 2. Check if this is a payment screenshot (for users or admin testing)
     if message.photo:
