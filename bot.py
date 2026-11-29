@@ -11,6 +11,7 @@ from io import BytesIO
 import json
 import os
 import sys
+import requests
 
 # Import config and verification
 import config
@@ -1341,6 +1342,244 @@ def handle_plan_selection(call):
         except Exception:
             pass
 
+# ==================== AUTO-PAY GATEWAY (pay2 / gateway.anujbots.in) ====================
+# Toggle ON hone par: gateway se QR banta hai aur autoverify.php se payment
+# AUTO verify hota hai (koi screenshot / admin approve nahi). Toggle OFF par purana
+# manual UPI + screenshot flow chalta rehta hai.
+_AUTOPAY_PROCESSED = set()   # delivered order_ids (double-delivery guard)
+_AUTOPAY_LOCK = threading.Lock()
+
+def _autopay_base_url():
+    base = str(settings.get('autopay_base_url') or "https://gateway.anujbots.in/").strip()
+    if not base.endswith('/'):
+        base += '/'
+    return base
+
+def _autopay_create_qr(amount, customer_name=None, customer_phone=None, note=None):
+    """Gateway autoqr.php se payment QR banao. Success par (data_dict, None) warna (None, error)."""
+    api_key = str(settings.get('autopay_api_key') or "").strip()
+    if not api_key:
+        return None, "AutoPay API key set nahi hai"
+    amt = config.parse_amount(amount)
+    if amt is None:
+        return None, "Invalid amount"
+    try:
+        params = {'api_key': api_key, 'amount': amt}
+        if customer_name:
+            params['customer_name'] = str(customer_name)[:80]
+        if customer_phone:
+            params['customer_phone'] = str(customer_phone)
+        if note:
+            params['note'] = str(note)[:200]
+        r = requests.get(_autopay_base_url() + 'autoqr.php', params=params, timeout=15)
+        data = r.json()
+        if str(data.get('status')).lower() == 'success' and isinstance(data.get('data'), dict):
+            return data['data'], None
+        return None, str(data.get('message') or data.get('error') or 'autoqr failed')
+    except Exception as e:
+        logging.error(f"autopay create_qr error: {type(e).__name__}: {e}")
+        return None, type(e).__name__
+
+def _autopay_check_status(order_id):
+    """autoverify.php se status poll karo. Returns data dict or None."""
+    api_key = str(settings.get('autopay_api_key') or "").strip()
+    if not api_key or not order_id:
+        return None
+    try:
+        r = requests.get(_autopay_base_url() + 'autoverify.php',
+                         params={'api_key': api_key, 'order_id': order_id}, timeout=15)
+        data = r.json()
+        if isinstance(data.get('data'), dict):
+            return data['data']
+        return None
+    except Exception as e:
+        logging.error(f"autopay check_status error: {type(e).__name__}: {e}")
+        return None
+
+def _autopay_fetch_qr_bytes(qr_url):
+    """Gateway QR image ko bytes me lao (display + download ke liye)."""
+    try:
+        r = requests.get(qr_url, timeout=20)
+        if r.status_code == 200 and r.content:
+            return BytesIO(r.content)
+    except Exception as e:
+        logging.error(f"autopay fetch qr error: {type(e).__name__}: {e}")
+    return None
+
+def _autopay_expire(chat_id, user_id, order_id, order_num):
+    """QR expire — pending clear karo aur user ko batao."""
+    try:
+        pend = pending_verifications.get(str(user_id))
+        if pend and pend.get('order_id') == order_id:
+            del pending_verifications[str(user_id)]
+        m = bot.send_message(
+            chat_id,
+            f"⌛ <b>QR EXPIRED</b> (Order #{order_num})\n\n"
+            "5 minute ke andar payment nahi aayi. Naya QR banane ke liye plan dobara select karein.",
+            parse_mode="HTML", protect_content=False
+        )
+        track_msg(chat_id, m.message_id)
+    except Exception as e:
+        logging.error(f"autopay expire error: {type(e).__name__}: {e}")
+
+def _autopay_deliver(chat_id, user_id, order_id, verify_data):
+    """Gateway PAID confirm hone par access auto-deliver karo (verif.verify_payment reuse)."""
+    try:
+        if str(user_id) not in pending_verifications:
+            return
+        admin_id = (settings.get('admin_ids') or ["AUTO"])[0]
+        success, msg = verif.verify_payment(str(user_id), admin_id)
+        if success:
+            utr = verify_data.get('utr', '')
+            amt = verify_data.get('amount', '')
+            note = (
+                "✅ <b>AUTO PAYMENT VERIFIED</b>\n\n"
+                f"Order: <code>{_html_escape(order_id)}</code>\n"
+                f"Amount: <b>₹{_html_escape(str(amt))}</b>"
+                + (f"\nUTR: <code>{_html_escape(str(utr))}</code>" if utr else "")
+            )
+            try:
+                m = bot.send_message(chat_id, note, parse_mode="HTML", protect_content=False)
+                track_msg(chat_id, m.message_id)
+            except Exception:
+                pass
+        else:
+            # Auto-verify ho gaya par link bana nahi — admin ko batao.
+            logging.error(f"autopay deliver: verify_payment failed: {msg}")
+            try:
+                primary_admin = admin_id
+                bot.send_message(primary_admin,
+                                 f"⚠️ <b>Auto-Pay:</b> Order <code>{_html_escape(order_id)}</code> PAID hai "
+                                 f"par access deliver nahi hua: {_html_escape(str(msg))}",
+                                 parse_mode="HTML")
+            except Exception:
+                pass
+    except Exception as e:
+        logging.error(f"autopay deliver error: {type(e).__name__}: {e}")
+
+def _autopay_poll_worker(chat_id, user_id, order_id, plan_type, order_num):
+    """Har 5 second autoverify.php poll karo — PAID par deliver, EXPIRED par stop (max ~5 min)."""
+    waited = 0
+    max_seconds = 330
+    while waited < max_seconds:
+        time.sleep(5)
+        waited += 5
+        pend = pending_verifications.get(str(user_id))
+        if not pend or pend.get('order_id') != order_id:
+            return  # user ne cancel kiya / naya order banaya
+        data = _autopay_check_status(order_id)
+        if not data:
+            continue
+        status = str(data.get('status', '')).upper()
+        if status == 'PAID':
+            with _AUTOPAY_LOCK:
+                if order_id in _AUTOPAY_PROCESSED:
+                    return
+                _AUTOPAY_PROCESSED.add(order_id)
+            _autopay_deliver(chat_id, user_id, order_id, data)
+            return
+        if status == 'EXPIRED':
+            _autopay_expire(chat_id, user_id, order_id, order_num)
+            return
+    # 5 min pura — QR expire maano
+    pend = pending_verifications.get(str(user_id))
+    if pend and pend.get('order_id') == order_id:
+        _autopay_expire(chat_id, user_id, order_id, order_num)
+
+def _handle_buy_now_autopay(call, plan_type, plan):
+    """Auto-Pay flow: gateway QR bhejo + PhonePe/Paytm intent buttons + polling start."""
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+    msg_id = call.message.message_id
+
+    amount_val = config.parse_amount(plan.get('amount'))
+    if amount_val is None:
+        bot.answer_callback_query(call.id, "⚠️ Auto-Pay: is plan ka amount valid nahi hai.", show_alert=True)
+        return
+
+    qr_data, err = _autopay_create_qr(amount_val, customer_name=call.from_user.first_name, note=plan.get('name', ''))
+    if not qr_data:
+        logging.error(f"autopay create_qr failed: {err}")
+        bot.answer_callback_query(call.id, "⚠️ Auto-Pay QR nahi bana — manual payment dikha rahe hain.", show_alert=True)
+        _buy_now_manual(call, plan_type, plan)
+        return
+
+    order_id = qr_data.get('order_id', '')
+    payment_url = qr_data.get('payment_url', '')
+    qr_url = qr_data.get('qr_url', '')
+    intent = qr_data.get('intent') or {}
+    gw_amount = qr_data.get('amount', amount_val)
+
+    settings['total_orders'] = settings.get('total_orders', 0) + 1
+    order_num = settings['total_orders']
+    save_settings()
+
+    pending_verifications[str(user_id)] = {
+        'plan': plan_type,
+        'amount': gw_amount,
+        'order_number': order_num,
+        'initiated_at': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        'username': call.from_user.username,
+        'first_name': call.from_user.first_name,
+        'autopay': True,
+        'order_id': order_id,
+        'payment_url': payment_url,
+        'qr_url': qr_url,
+    }
+
+    try:
+        bot.delete_message(chat_id, msg_id)
+    except:
+        pass
+    if msg_id in user_all_messages.get(str(chat_id), []):
+        user_all_messages[str(chat_id)].remove(msg_id)
+
+    caption = f"""
+<b>💰 ORDER #{order_num}: PAY ₹{gw_amount}</b>
+<b>Plan:</b> {_html_escape(plan.get('name', 'Premium'))}
+
+⚡ <b>AUTO-VERIFY PAYMENT</b>
+Amount: <b>₹{gw_amount}</b>
+Exact amount pay karein. Payment turant auto-verify hoga — <b>koi screenshot nahi chahiye</b>.
+
+<b>How to pay:</b>
+1. Neeche <b>Pay via PhonePe / Paytm</b> button dabayein, ya QR scan karein
+2. Exact ₹{gw_amount} pay karein
+3. Payment auto-verify hote hi aapko join link mil jayega
+
+⏳ <i>QR sirf 5 minute ke liye valid hai.</i>
+    """
+
+    keyboard = types.InlineKeyboardMarkup(row_width=1)
+    if payment_url:
+        keyboard.add(make_button("💳 Pay Now (Checkout Page)", url=payment_url))
+    if intent.get('phonepe'):
+        keyboard.add(make_button("📲 Pay via PhonePe", url=intent['phonepe']))
+    if intent.get('paytm'):
+        keyboard.add(make_button("📲 Pay via Paytm", url=intent['paytm']))
+    keyboard.add(make_button("📥 Download QR", callback_data="qr_save"))
+    keyboard.add(make_button("🔙 Back", callback_data=f"plan_{plan_type}"))
+
+    qr_bio = _autopay_fetch_qr_bytes(qr_url) if qr_url else None
+    try:
+        if qr_bio:
+            sent_msg = bot.send_photo(chat_id, photo=qr_bio, caption=caption,
+                                      reply_markup=keyboard, parse_mode="HTML", protect_content=False)
+        else:
+            sent_msg = bot.send_message(chat_id, caption, reply_markup=keyboard,
+                                        parse_mode="HTML", protect_content=False)
+        track_msg(chat_id, sent_msg.message_id)
+        delete_message_after_delay(chat_id, sent_msg.message_id, 300, send_timeout_msg=True)
+    except Exception as e:
+        logging.error(f"autopay send qr error: {type(e).__name__}: {e}")
+
+    bot.answer_callback_query(call.id, "✅ Auto-Pay QR ready! Payment par auto-verify hoga.")
+
+    threading.Thread(target=_autopay_poll_worker,
+                     args=(chat_id, user_id, order_id, plan_type, order_num),
+                     daemon=True).start()
+
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith('buy_'))
 def handle_buy_now(call):
     user_id = call.from_user.id
@@ -1393,7 +1632,21 @@ Jab tak admin purane payment ko verify/reject nahi kar dete, aap naya payment cr
         bot.answer_callback_query(call.id, "❌ Plan not found!", show_alert=True)
         return
 
-    # Manual UPI/QR payment flow only (pay2 auto-pay gateway fully removed).
+    # Auto-Pay gateway ON (+ API key set) → gateway QR + auto-verify flow
+    if settings.get('autopay_enabled', False) and str(settings.get('autopay_api_key') or "").strip():
+        _handle_buy_now_autopay(call, plan_type, plan)
+        return
+
+    # Warna purana MANUAL UPI + screenshot flow
+    _buy_now_manual(call, plan_type, plan)
+
+
+def _buy_now_manual(call, plan_type, plan):
+    """Manual UPI/QR payment: local QR + screenshot + admin-approve flow."""
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+    msg_id = call.message.message_id
+
     # Generate QR FIRST — fail fast (and cleanly) if this plan's amount is invalid,
     # instead of raising an error later and leaving a broken order.
     qr_image = premium_bot.generate_qr_code(settings['upi_id'], plan['amount'], settings['upi_name'])
@@ -1477,12 +1730,32 @@ def handle_qr_save(call):
 
     # Pending order se amount nikaalo (agar available ho)
     amount = None
+    pend = None
     try:
         pend = pending_verifications.get(str(user_id))
         if pend and pend.get('amount'):
             amount = pend.get('amount')
     except Exception:
+        pend = None
         amount = None
+
+    # Auto-Pay order → gateway ka QR download ke liye bhejo (local QR nahi).
+    if pend and pend.get('autopay') and pend.get('qr_url'):
+        _fname = f"payment_qr_{amount}.png" if amount else "payment_qr.png"
+        _note_ap = (
+            "📥 <b>QR FILE — DOWNLOAD</b>\n\n"
+            f"Amount: <b>₹{_html_escape(str(amount))}</b>\n\n"
+            "File par tap karke download / save kar lo."
+        )
+        bio = _autopay_fetch_qr_bytes(pend['qr_url'])
+        if bio:
+            try:
+                m = bot.send_document(chat_id, document=bio, visible_file_name=_fname,
+                                      caption=_note_ap, parse_mode="HTML", protect_content=False)
+                track_msg(chat_id, m.message_id)
+            except Exception as _e:
+                logging.error(f"handle_qr_save autopay send error: {type(_e).__name__}: {_e}")
+            return
 
     qr_image = None
     try:
@@ -1919,6 +2192,41 @@ Order successfully cancel ho gaya. Naya order create karne ke liye /start use ka
 # ========== /SETTINGS COMMAND (FIXED HTML) ==========
 # ========== ADMIN PANEL (Button Based) ==========
 
+def _admin_autopay_text():
+    """Auto-Pay page ka status text."""
+    on = bool(settings.get('autopay_enabled', False))
+    key = str(settings.get('autopay_api_key') or "").strip()
+    if key:
+        masked = (key[:6] + "..." + key[-4:]) if len(key) > 12 else "***"
+        key_line = f"<code>{_html_escape(masked)}</code> ✅"
+    else:
+        key_line = "❌ Set nahi hai"
+
+    warn = ""
+    if on and not key:
+        warn = "\n\n⚠️ <b>API key set nahi hai</b> — Auto-Pay kaam nahi karega. Pehle 🔑 API key daalein."
+
+    return (
+        "<b>💳 AUTO-PAY GATEWAY</b>\n\n"
+        f"<b>Status:</b> {'🟢 ON' if on else '🔴 OFF'}\n"
+        f"<b>API Key:</b> {key_line}\n"
+        f"<b>Gateway:</b> <code>{_html_escape(settings.get('autopay_base_url', ''))}</code>\n\n"
+        "<i>ON hone par users ko gateway ka QR milega aur payment AUTO verify hoga "
+        "(screenshot / admin approve nahi chahiye).\n"
+        "OFF par purana manual UPI + screenshot flow chalega.</i>"
+        + warn
+    )
+
+def _admin_autopay_keyboard():
+    on = bool(settings.get('autopay_enabled', False))
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        types.InlineKeyboardButton(f"⚡ Auto-Pay Gateway: {'ON' if on else 'OFF'}", callback_data="admin_autopay_toggle"),
+        types.InlineKeyboardButton("🔑 Set / Change API Key", callback_data="admin_c_setautopay"),
+        types.InlineKeyboardButton("⬅️ Back to Menu", callback_data="admin_main")
+    )
+    return kb
+
 def admin_menu_keyboard():
     keyboard = types.InlineKeyboardMarkup(row_width=2)
     
@@ -1934,24 +2242,29 @@ def admin_menu_keyboard():
         types.InlineKeyboardButton("📊 Stats & Sales", callback_data="admin_stats", color="positive")
     )
 
-    # Row 3: Admin & Modes
+    # Row 3: Auto-Pay (dedicated page)
+    keyboard.add(
+        types.InlineKeyboardButton("💳 Auto-Pay Gateway", callback_data="admin_autopay", color="positive")
+    )
+
+    # Row 4: Admin & Modes
     keyboard.add(
         types.InlineKeyboardButton("👑 Admin Mgmt", callback_data="admin_users", color="negative"),
         types.InlineKeyboardButton("🔐 Bot Modes", callback_data="admin_modes", color="negative")
     )
     
-    # Row 4: Tools
+    # Row 5: Tools
     keyboard.add(
         types.InlineKeyboardButton("📤 Broadcast", callback_data="admin_broadcast", color="primary"),
         types.InlineKeyboardButton("📥 Clone Config", callback_data="admin_clone", color="primary")
     )
 
-    # Row 5: All remaining actions as buttons (no command typing needed)
+    # Row 6: All remaining actions as buttons (no command typing needed)
     keyboard.add(
         types.InlineKeyboardButton("⚙️ Setup & Tools", callback_data="admin_more", color="primary")
     )
 
-    # Row 6: Close
+    # Row 7: Close
     keyboard.add(types.InlineKeyboardButton("❌ Close Menu", callback_data="admin_close"))
 
     return keyboard
@@ -2039,6 +2352,23 @@ def handle_admin_callbacks(call):
         kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="admin_main"))
         bot.edit_message_text(text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb, parse_mode="HTML")
 
+    elif data == "admin_autopay":
+        bot.edit_message_text(
+            _admin_autopay_text(),
+            chat_id=call.message.chat.id, message_id=call.message.message_id,
+            reply_markup=_admin_autopay_keyboard(), parse_mode="HTML")
+
+    elif data == "admin_autopay_toggle":
+        settings['autopay_enabled'] = not settings.get('autopay_enabled', False)
+        save_settings()
+        try:
+            bot.edit_message_text(
+                _admin_autopay_text(),
+                chat_id=call.message.chat.id, message_id=call.message.message_id,
+                reply_markup=_admin_autopay_keyboard(), parse_mode="HTML")
+        except Exception:
+            pass
+
     elif data == "admin_modes":
         kb = types.InlineKeyboardMarkup(row_width=1)
         kb.add(
@@ -2049,6 +2379,8 @@ def handle_admin_callbacks(call):
             types.InlineKeyboardButton(f"🆘 Support Button: {'ON' if settings.get('support_status', True) else 'OFF'}", callback_data="mode_toggle_support"),
             types.InlineKeyboardButton(f"🧩 Multi-Button Layout: {'ON' if settings.get('multi_button_mode') else 'OFF'}", callback_data="mode_toggle_btnlayout"),
             types.InlineKeyboardButton(f"🔒 Save/Forward Restriction: {'ON' if settings.get('save_restriction', True) else 'OFF'}", callback_data="mode_toggle_saverestrict"),
+            types.InlineKeyboardButton(f"⚡ Auto-Pay Gateway: {'ON' if settings.get('autopay_enabled', False) else 'OFF'}", callback_data="mode_toggle_autopay"),
+            types.InlineKeyboardButton("🔑 Set AutoPay API Key", callback_data="admin_c_setautopay"),
             types.InlineKeyboardButton("⬅️ Back to Menu", callback_data="admin_main")
         )
         bot.edit_message_text(
@@ -2056,12 +2388,15 @@ def handle_admin_callbacks(call):
             "<i>🧩 Multi-Button Layout = ON karne par channel/demo buttons 1-2-1 pattern me "
             "dikhenge. OFF par ek line me ek button.\n\n"
             "🔒 Save/Forward Restriction = ON par users bot ka content save/forward nahi kar "
-            "sakte (QR image chhod kar). OFF karne par sab content save/forward ho sakega.</i>",
+            "sakte (QR image chhod kar). OFF karne par sab content save/forward ho sakega.\n\n"
+            "⚡ Auto-Pay Gateway = ON par payment gateway se QR banta hai aur payment "
+            "AUTO verify hota hai (screenshot nahi chahiye). Pehle 🔑 Set AutoPay API Key "
+            "karke key daalein. OFF par purana manual UPI + screenshot flow chalega.</i>",
             chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb, parse_mode="HTML")
 
     elif data.startswith("mode_toggle_"):
         mode = data.replace("mode_toggle_", "")
-        key = {"join": "join_request_mode", "proof": "payment_proof_status", "force": "force_join_status", "auto": "auto_accept_requests", "support": "support_status", "btnlayout": "multi_button_mode", "saverestrict": "save_restriction"}.get(mode)
+        key = {"join": "join_request_mode", "proof": "payment_proof_status", "force": "force_join_status", "auto": "auto_accept_requests", "support": "support_status", "btnlayout": "multi_button_mode", "saverestrict": "save_restriction", "autopay": "autopay_enabled"}.get(mode)
         if key:
             _mode_defaults = {"support_status": True, "save_restriction": True}
             settings[key] = not settings.get(key, _mode_defaults.get(key, False))
@@ -2279,7 +2614,7 @@ def handle_admin_callbacks(call):
                   "admin_c_clearplandemo", "admin_c_cleardemodesc", "admin_c_addch",
                   "admin_c_editch", "admin_c_removech", "admin_c_setprooflink",
                   "admin_c_setproofch", "admin_c_setbackupch", "admin_c_impdata",
-                  "admin_c_impmongo", "admin_c_cloneconfig"):
+                  "admin_c_impmongo", "admin_c_cloneconfig", "admin_c_setautopay"):
         _ask_cfg = {
             "admin_c_setstartmsg": ("📝 <b>Start Message set karein</b>\n\nAb jo <b>media (photo/video) ya text</b> start pe dikhana hai, woh <b>abhi bhejein</b>.", "setstartmsg", True),
             "admin_c_addstartdemo": ("🎬 <b>Add /start Demo</b>\n\nAb demo <b>media (photo/video) ya text</b> bhejein — /start demos me add ho jayega.", "set_start_demos", True),
@@ -2295,6 +2630,7 @@ def handle_admin_callbacks(call):
             "admin_c_impdata": ("📥 Ab <b>JSON file</b> bhejein (users import):", "impdata", True),
             "admin_c_impmongo": ("☁️ Ab <b>JSON file</b> bhejein (MongoDB merge import):", "imp_to_mongo", True),
             "admin_c_cloneconfig": ("📥 <b>Clone Config</b>\n\nSource DB name bhejein (jisse config clone karna hai):", "clone_config", False),
+            "admin_c_setautopay": ("🔑 <b>Set AutoPay API Key</b>\n\nGateway (gateway.anujbots.in) ka <b>API key</b> bhejein:", "setautopay", False),
         }
         _prompt, _cmd, _mode = _ask_cfg[data]
         if _mode == "id_media":
@@ -3347,6 +3683,28 @@ def handle_set_proof_link(message):
     settings['payment_proof_link'] = url
     save_settings()
     bot.reply_to(message, f"✅ Payment Proof Link set to: {url}", parse_mode="HTML")
+
+@bot.message_handler(commands=['setautopay'])
+def handle_set_autopay_key(message):
+    """Set Auto-Pay gateway (gateway.anujbots.in) API key."""
+    if not is_admin(message.from_user.id):
+        return
+
+    args = (message.text or "").split(maxsplit=1)
+    if len(args) < 2 or not args[1].strip():
+        bot.reply_to(message, "Usage: <code>/setautopay YOUR_API_KEY</code>", parse_mode="HTML")
+        return
+
+    key = args[1].strip()
+    settings['autopay_api_key'] = key
+    save_settings()
+    masked = (key[:6] + "..." + key[-4:]) if len(key) > 12 else "***"
+    bot.reply_to(
+        message,
+        f"✅ AutoPay API key saved: <code>{_html_escape(masked)}</code>\n"
+        "Ab Admin Menu me <b>💳 Auto-Pay Gateway</b> kholkar usse <b>ON</b> karein.",
+        parse_mode="HTML"
+    )
 
 # set_buy_url removed
 
@@ -4823,6 +5181,7 @@ _ADMIN_CMD_HANDLERS = {
     "set_proof_link": handle_set_proof_link,
     "set_proof_channel": handle_set_proof_channel,
     "set_backup_ch": handle_set_backup_ch,
+    "setautopay": handle_set_autopay_key,
     "media_cache_now": handle_media_cache_now,
     "media_check": handle_media_check,
     # demos
