@@ -228,22 +228,18 @@ class VerificationSystem:
         """Main menu with premium channels shown directly + channel-based colors + Contact Support"""
         keyboard = types.InlineKeyboardMarkup(row_width=1)
 
-        # 1. Free Video Channel
-        is_paid = settings.get('demo_paid_status', False)
-        demo_amount = settings.get('demo_amount', '10')
-        demo_link = settings.get('demo_channel_link', '')
+        # 1. Free Video Channel (demo) — link-based, Show/Hide admin toggle (demo_status)
+        if settings.get('demo_status', True):
+            demo_link = settings.get('demo_channel_link', '')
 
-        if is_paid:
-            btn = make_colored_button(f"📢 Free Video Channel (₹{demo_amount})", callback_data="plan_demo")
-            keyboard.add(btn)
-        elif demo_link:
-            btn = types.InlineKeyboardButton("📢 Free Video Channel", url=demo_link)
-            # Add style for link buttons if supported by Telegram version
-            setattr(btn, 'button_style', get_random_button_color_nondefault())
-            keyboard.add(btn)
-        else:
-            btn = make_colored_button("📢 Free Video Channel (Not Set)", callback_data="demo_not_set")
-            keyboard.add(btn)
+            if demo_link:
+                btn = types.InlineKeyboardButton("📢 Free Video Channel", url=demo_link)
+                # Add style for link buttons if supported by Telegram version
+                setattr(btn, 'button_style', get_random_button_color_nondefault())
+                keyboard.add(btn)
+            else:
+                btn = make_colored_button("📢 Free Video Channel (Not Set)", callback_data="demo_not_set")
+                keyboard.add(btn)
 
         # 2. Premium Channels (Directly shown — button shows only channel name)
         channels = settings.get("premium_channels", [])

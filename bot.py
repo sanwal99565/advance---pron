@@ -1424,19 +1424,15 @@ def _autopay_expire(chat_id, user_id, order_id, order_num):
     except Exception as e:
         logging.error(f"autopay expire error: {type(e).__name__}: {e}")
 
-def _autopay_handle_proof_screenshot(message):
-    """Auto-Pay ke baad user ka payment screenshot → proof channel + auto broadcast."""
-    user_id_str = str(message.from_user.id)
-    rec = _autopay_awaiting_proof.pop(user_id_str, None)
-    if not rec:
-        return False
-    photo = message.photo[-1]
-    file_id = photo.file_id
+def _autopay_finalize(user_id_str, file_id, rec, chat_id):
+    """Proof mil gaya → (1) proof channel  (2) join link  (3) auto broadcast  (4) confirm."""
     plan = config.PLANS.get(rec.get('plan_type')) or {
         'name': rec.get('plan_name', 'Premium'),
         'amount': rec.get('amount', ''),
     }
     order_num = rec.get('order_number', 'N/A')
+    pend = pending_verifications.get(user_id_str) or {}
+    user_name = pend.get('first_name') or rec.get('plan_name') or 'User'
 
     # 1. Proof channel par bhejo
     proof_channel = settings.get('proof_channel_id', '')
@@ -1444,7 +1440,7 @@ def _autopay_handle_proof_screenshot(message):
         caption = f"""
 ✅ <b>PAYMENT PROOF (AUTO-VERIFIED)</b>
 
-👤 <b>Name:</b> {_html_escape(message.from_user.first_name or 'N/A')}
+👤 <b>Name:</b> {_html_escape(str(user_name))}
 🆔 <b>User ID:</b> <code>{user_id_str}</code>
 📅 <b>Plan:</b> {_html_escape(str(plan.get('name', 'Premium')))}
 💰 <b>Amount:</b> ₹{plan.get('amount', rec.get('amount', ''))}
@@ -1458,8 +1454,7 @@ def _autopay_handle_proof_screenshot(message):
         except Exception as e:
             logging.error(f"autopay proof channel error: {type(e).__name__}: {e}")
 
-    # 2. Ab JOIN LINK bhejo (access) — proof milne ke baad hi.
-    pend = pending_verifications.get(user_id_str)
+    # 2. JOIN LINK bhejo (access) — proof ke baad hi.
     if pend:
         pend['screenshot_file_id'] = file_id  # sale record me proof save ho jaye
     admin_id = (settings.get('admin_ids') or ["AUTO"])[0]
@@ -1473,19 +1468,23 @@ def _autopay_handle_proof_screenshot(message):
 
     # 4. User ko confirm
     if success:
-        bot.reply_to(
-            message,
-            "✅ <b>Payment proof received!</b>\n"
-            "Aapka join link bhej diya gaya hai — channel me join karein. Dhanyavaad! 🙏",
-            parse_mode="HTML"
-        )
+        try:
+            bot.send_message(
+                chat_id,
+                "✅ <b>Payment proof received!</b>\n"
+                "Aapka join link bhej diya gaya hai — channel me join karein. Dhanyavaad! 🙏",
+                parse_mode="HTML")
+        except Exception:
+            pass
     else:
-        logging.error(f"autopay proof: verify_payment failed: {msg}")
-        bot.reply_to(
-            message,
-            "⚠️ Proof mil gaya, par join link banane me problem aayi. Admin ko bata diya gaya hai.",
-            parse_mode="HTML"
-        )
+        logging.error(f"autopay finalize: verify_payment failed: {msg}")
+        try:
+            bot.send_message(
+                chat_id,
+                "⚠️ Proof mil gaya, par join link banane me problem aayi. Admin ko bata diya gaya hai.",
+                parse_mode="HTML")
+        except Exception:
+            pass
         try:
             bot.send_message(admin_id,
                              f"⚠️ <b>Auto-Pay:</b> Order <code>{_html_escape(str(order_num))}</code> "
@@ -1493,6 +1492,14 @@ def _autopay_handle_proof_screenshot(message):
                              parse_mode="HTML")
         except Exception:
             pass
+
+def _autopay_handle_proof_screenshot(message):
+    """Auto-Pay: user ka payment screenshot aaya → finalize (proof channel + link + broadcast)."""
+    user_id_str = str(message.from_user.id)
+    rec = _autopay_awaiting_proof.pop(user_id_str, None)
+    if not rec:
+        return False
+    _autopay_finalize(user_id_str, message.photo[-1].file_id, rec, message.chat.id)
     return True
 
 def _autopay_paid_await_proof(chat_id, user_id, order_id, verify_data, plan_type, order_num):
@@ -1505,14 +1512,22 @@ def _autopay_paid_await_proof(chat_id, user_id, order_id, verify_data, plan_type
         plan_name = (config.PLANS.get(plan_type) or {}).get('name', pend.get('plan', 'Premium'))
         utr = verify_data.get('utr', '')
         amt = verify_data.get('amount', pend.get('amount', ''))
-        # Screenshot ka intezaar — link baad me jayega
-        _autopay_awaiting_proof[str(user_id)] = {
+        rec = {
             'plan_type': plan_type,
             'plan_name': plan_name,
             'amount': amt,
             'order_number': order_num,
             'utr': utr,
         }
+        _autopay_awaiting_proof[str(user_id)] = rec
+
+        # User ne pehle hi screenshot bhej diya tha? → turant deliver karo, dobara na maango.
+        early_shot = pend.get('screenshot_file_id')
+        if early_shot:
+            _autopay_awaiting_proof.pop(str(user_id), None)
+            _autopay_finalize(str(user_id), early_shot, rec, chat_id)
+            return
+
         note = (
             "✅ <b>PAYMENT RECEIVED!</b>\n\n"
             f"Order: <code>{_html_escape(order_id)}</code>\n"
@@ -2083,6 +2098,21 @@ Aapne payment proof ko <b>File / Document / Video</b> ke roop mein bheja hai.
         if _autopay_handle_proof_screenshot(message):
             return
 
+    # 1d. Auto-Pay: user ne gateway PAID hone se PEHLE screenshot bhej diya.
+    #     Isko MANUAL verify flow me na bhejein (warna admin ko Approve/Reject aata hai) —
+    #     bas store kar lo; gateway PAID hote hi auto-deliver ho jayega.
+    if (message.photo and not is_admin(user_id)
+            and user_id_str in pending_verifications
+            and pending_verifications[user_id_str].get('autopay')):
+        pending_verifications[user_id_str]['screenshot_file_id'] = message.photo[-1].file_id
+        bot.reply_to(
+            message,
+            "✅ <b>Screenshot mil gaya!</b>\n"
+            "Payment auto-verify hone ke baad aapka join link bhej diya jayega. Thoda wait karein 🙏",
+            parse_mode="HTML"
+        )
+        return
+
     # 2. Check if this is a payment screenshot (for users or admin testing)
     if message.photo:
         if verif.handle_screenshot(message):
@@ -2326,6 +2356,80 @@ def _admin_autopay_keyboard():
     )
     return kb
 
+def _known_chat_ids_for_invites():
+    """Invite revoke ke liye saare candidate chat IDs (premium + plans + demo)."""
+    ids = []
+    for ch in (settings.get('premium_channels', []) or []):
+        cid = (ch or {}).get('channel_id')
+        if cid:
+            ids.append(cid)
+    try:
+        for p in (config.PLANS or {}).values():
+            if p.get('channel_id'):
+                ids.append(p['channel_id'])
+            for c in (p.get('channel_ids') or []):
+                if c:
+                    ids.append(c)
+    except Exception:
+        pass
+    if settings.get('demo_channel_id'):
+        ids.append(settings['demo_channel_id'])
+    # dedupe (order preserve)
+    seen = set()
+    out = []
+    for i in ids:
+        s = str(i)
+        if s and s not in seen:
+            seen.add(s)
+            out.append(i)
+    return out
+
+def _extract_invite_urls():
+    """config.invite_links se saare invite URL nikaalo (prefix hata kar)."""
+    urls = set()
+    try:
+        for _uid, entries in (config.invite_links or {}).items():
+            if not isinstance(entries, list):
+                entries = [entries]
+            for e in entries:
+                links = []
+                if isinstance(e, dict):
+                    links = e.get('links') or []
+                elif isinstance(e, str):
+                    links = [e]
+                for l in links:
+                    s = str(l)
+                    if 'http' in s:
+                        urls.add('http' + s.split('http', 1)[1].strip())
+    except Exception:
+        pass
+    return list(urls)
+
+def _revoke_all_invite_links():
+    """Bot ne jo bhi invite link banaye, sab revoke karo + storage clear karo."""
+    urls = _extract_invite_urls()
+    chats = _known_chat_ids_for_invites()
+    revoked = 0
+    failed = 0
+    for url in urls:
+        ok = False
+        for cid in chats:
+            try:
+                bot.revoke_chat_invite_link(chat_id=cid, invite_link=url)
+                revoked += 1
+                ok = True
+                break
+            except Exception:
+                continue
+        if not ok:
+            failed += 1
+    try:
+        config.invite_links.clear()
+        config.save_json_file(config.INVITE_LINKS_FILE, config.invite_links)
+    except Exception as e:
+        logging.error(f"invite_links clear/save error: {e}")
+    return revoked, failed, len(urls)
+
 def admin_menu_keyboard():
     keyboard = types.InlineKeyboardMarkup(row_width=2)
     
@@ -2468,6 +2572,44 @@ def handle_admin_callbacks(call):
         except Exception:
             pass
 
+    elif data == "admin_revoke_links":
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(
+            types.InlineKeyboardButton("✅ Haan, sab revoke karo", callback_data="admin_revoke_links_yes"),
+            types.InlineKeyboardButton("⬅️ Cancel", callback_data="admin_modes")
+        )
+        try:
+            bot.edit_message_text(
+                "<b>🗑️ REVOKE ALL INVITE LINKS</b>\n\n"
+                "Bot ne ab tak jo bhi invite link banaye hain, wo <b>sab revoke</b> ho jayenge "
+                "aur users un se dobara join nahi kar payenge.\n\n"
+                "⚠️ Ye action <b>wapas nahi</b> hota. Sirf tab karein jab purane links band karne hain.\n\n"
+                "<i>Note: Pending join requests ko ye decline nahi karta.</i>",
+                chat_id=call.message.chat.id, message_id=call.message.message_id,
+                reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            pass
+
+    elif data == "admin_revoke_links_yes":
+        bot.answer_callback_query(call.id, "🗑️ Revoking... thoda samay lag sakta hai")
+        _admin_chat = call.message.chat.id
+
+        def _revoke_worker():
+            revoked, failed, total = _revoke_all_invite_links()
+            try:
+                bot.send_message(
+                    _admin_chat,
+                    "<b>🗑️ REVOKE COMPLETE</b>\n\n"
+                    f"Total links: {total}\n"
+                    f"✅ Revoked: {revoked}\n"
+                    f"❌ Failed: {failed}\n\n"
+                    "Purane sab invite links revoke kar diye gaye hain.",
+                    parse_mode="HTML")
+            except Exception:
+                pass
+
+        threading.Thread(target=_revoke_worker, daemon=True).start()
+
     elif data == "admin_modes":
         kb = types.InlineKeyboardMarkup(row_width=1)
         kb.add(
@@ -2480,6 +2622,7 @@ def handle_admin_callbacks(call):
             types.InlineKeyboardButton(f"🔒 Save/Forward Restriction: {'ON' if settings.get('save_restriction', True) else 'OFF'}", callback_data="mode_toggle_saverestrict"),
             types.InlineKeyboardButton(f"⚡ Auto-Pay Gateway: {'ON' if settings.get('autopay_enabled', False) else 'OFF'}", callback_data="mode_toggle_autopay"),
             types.InlineKeyboardButton("🔑 Set AutoPay API Key", callback_data="admin_c_setautopay"),
+            types.InlineKeyboardButton("🗑️ Revoke All Invite Links", callback_data="admin_revoke_links"),
             types.InlineKeyboardButton("⬅️ Back to Menu", callback_data="admin_main")
         )
         bot.edit_message_text(
@@ -2503,25 +2646,23 @@ def handle_admin_callbacks(call):
             handle_admin_callbacks(types.CallbackQuery(id='0', from_user=call.from_user, chat_instance='0', message=call.message, data='admin_modes', json_string='{}'))
 
     elif data == "admin_demo":
+        # Demo settings: Link + Show/Hide (ON/OFF) toggle.
+        on = bool(settings.get('demo_status', True))
         kb = types.InlineKeyboardMarkup(row_width=1)
         kb.add(
-            types.InlineKeyboardButton(f"🔄 Status: {'PAID' if settings.get('demo_paid_status') else 'FREE'}", callback_data="demo_toggle_status"),
-            types.InlineKeyboardButton("💰 Set Demo Price", callback_data="demo_set_price"),
+            types.InlineKeyboardButton(f"🔄 Show in Menu: {'ON' if on else 'OFF'}", callback_data="demo_toggle_status"),
             types.InlineKeyboardButton("🔗 Set Demo Link", callback_data="demo_set_link"),
-            types.InlineKeyboardButton("🆔 Set Demo ID", callback_data="demo_set_id"),
             types.InlineKeyboardButton("⬅️ Back to Menu", callback_data="admin_main")
         )
-        text = f"<b>🎥 DEMO SETTINGS</b>\n\n<b>Status:</b> {'PAID' if settings.get('demo_paid_status') else 'FREE'}\n<b>Price:</b> ₹{settings.get('demo_amount', '10')}\n<b>ID:</b> <code>{settings.get('demo_channel_id', 'Not Set')}</code>\n<b>Link:</b> {settings.get('demo_channel_link', 'Not Set')}\n<b>Color:</b> Auto-Random 🎲"
+        text = (f"<b>🎥 DEMO SETTINGS</b>\n\n"
+                f"<b>Status:</b> {'ON' if on else 'OFF'} (OFF = users ko \"📢 Free Video Channel\" button nahi dikhega)\n"
+                f"<b>Link:</b> {settings.get('demo_channel_link', 'Not Set')}")
         bot.edit_message_text(text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=kb, parse_mode="HTML")
 
     elif data == "demo_toggle_status":
-        settings['demo_paid_status'] = not settings.get('demo_paid_status', False)
+        settings['demo_status'] = not settings.get('demo_status', True)
         save_settings()
         handle_admin_callbacks(types.CallbackQuery(id='0', from_user=call.from_user, chat_instance='0', message=call.message, data='admin_demo', json_string='{}'))
-
-    elif data == "demo_set_price":
-        msg = bot.send_message(call.message.chat.id, "Enter Demo Price (₹):")
-        bot.register_next_step_handler(msg, lambda m: update_setting(m, 'demo_amount', "Demo Price"))
 
     elif data == "admin_users":
         kb = types.InlineKeyboardMarkup(row_width=1)
@@ -2552,10 +2693,6 @@ def handle_admin_callbacks(call):
     elif data == "demo_set_link":
         msg = bot.send_message(call.message.chat.id, "Enter New Demo Channel Link:")
         bot.register_next_step_handler(msg, lambda m: update_setting(m, 'demo_channel_link', "Demo Link"))
-
-    elif data == "demo_set_id":
-        msg = bot.send_message(call.message.chat.id, "Enter New Demo Channel ID:")
-        bot.register_next_step_handler(msg, lambda m: update_setting(m, 'demo_channel_id', "Demo ID"))
 
     # ==================== SETUP & TOOLS (extra commands as buttons) ====================
     elif data == "admin_more":
@@ -3049,10 +3186,6 @@ def handle_settings(message):
 
 <b>👑 Admins:</b> <code>{', '.join(settings.get('admin_ids', []))}</code>
 <b>📢 Demo Link:</b> {settings.get('demo_channel_link', 'Not Set')}
-<b>🆔 Demo ID:</b> <code>{settings.get('demo_channel_id', 'Not Set')}</code>
-<b>💰 Demo Price:</b> ₹{settings.get('demo_amount', '10')}
-<b>🎨 Demo Button Color:</b> Auto-Random 🎲
-<b>🔄 Demo Status:</b> {'PAID' if settings.get('demo_paid_status', False) else 'FREE'}
 
 <b>📋 Log Channel:</b> {settings.get('log_channel', 'Not Set')}
 <b>🧾 Proof Channel ID:</b> <code>{settings.get('proof_channel_id', 'Not Set')}</code>
@@ -3405,7 +3538,7 @@ def handle_stats(message):
 • Pending Tracked: {len(join_requests)}
 
 💰 <b>Pricing Info:</b>
-{pricing_info}• Demo: ₹{settings.get('demo_amount', '10')} ({'PAID' if settings.get('demo_paid_status') else 'FREE'})
+{pricing_info}• Demo (Free Channel): {settings.get('demo_channel_link', 'Not Set')}
 
 📁 <b>Storage:</b>
 • Data Files: {len(os.listdir(DATA_DIR))}
@@ -3633,7 +3766,9 @@ def handle_join_request_toggle(message):
     bot.reply_to(message, txt, parse_mode="HTML")
 
 def handle_chat_join_request(request):
-    """User ne approval-link se join request bheja → admins ko Approve/Decline buttons bhejo."""
+    """User ne approval-link se join request bheja.
+    - Auto-Accept ON  → turant auto-approve (admin ko manual button NAHI aayega).
+    - Auto-Accept OFF → admins ko Approve/Decline buttons bhejo."""
     try:
         chat_id = request.chat.id
         chat_title = getattr(request.chat, 'title', str(chat_id))
@@ -3646,6 +3781,8 @@ def handle_chat_join_request(request):
         except Exception:
             invite_url = ""
 
+        auto_accept = bool(settings.get('auto_accept_requests', False))
+
         record = {
             'user_id': str(user_id),
             'chat_id': str(chat_id),
@@ -3653,9 +3790,20 @@ def handle_chat_join_request(request):
             'username': getattr(user, 'username', '') or '',
             'first_name': getattr(user, 'first_name', '') or '',
             'invite_link': invite_url,
-            'status': 'pending',
+            'status': 'approved' if auto_accept else 'pending',
             'time': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         }
+
+        # ---- AUTO-ACCEPT: turant approve karo, manual button bilkul mat bhejo ----
+        if auto_accept:
+            try:
+                bot.approve_chat_join_request(chat_id, user_id)
+                logging.info(f"Auto-accepted join request: user {user_id} -> chat {chat_id}")
+            except Exception as e:
+                # Auto-approve fail hua (rate-limit / permission) → manual fallback
+                logging.error(f"Auto-accept failed for user {user_id} in {chat_id}: {e}")
+                record['status'] = 'pending'
+                auto_accept = False
 
         # Track (dedupe by user+chat, keep newest) — mutate the SAME list object
         # that config holds so persistence stays consistent.
@@ -3668,6 +3816,10 @@ def handle_chat_join_request(request):
             )]
             jr.append(record)
             config.save_join_requests()
+
+        # Auto-accept ho gaya → admin ko koi manual button nahi bhejna
+        if auto_accept:
+            return
 
         kb = types.InlineKeyboardMarkup(row_width=2)
         kb.add(
