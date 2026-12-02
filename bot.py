@@ -5,6 +5,7 @@ import qrcode
 import time
 import random
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import logging
 from io import BytesIO
@@ -392,11 +393,11 @@ logging.info("🧹 Auto-clean pending payments thread started (10min timeout, no
 _auto_delete_queue = []
 _auto_delete_lock = threading.Lock()
 
-def schedule_auto_delete(chat_id, message_id, delay_sec=43200):
+def schedule_auto_delete(chat_id, message_id, delay_sec=43200, send_timeout_msg=False):
     """Schedule a message for deletion after delay_sec (default 12h). Non-blocking."""
     expire_at = time.time() + max(1, int(delay_sec))
     with _auto_delete_lock:
-        _auto_delete_queue.append((expire_at, chat_id, message_id))
+        _auto_delete_queue.append((expire_at, chat_id, message_id, send_timeout_msg))
 
 def _auto_delete_cleanup_loop():
     while True:
@@ -412,9 +413,16 @@ def _auto_delete_cleanup_loop():
                         remaining.append(item)
                 _auto_delete_queue.clear()
                 _auto_delete_queue.extend(remaining)
-            for _expire, chat_id, message_id in ready:
+            for _expire, chat_id, message_id, send_timeout_msg in ready:
                 try:
                     bot.delete_message(chat_id, message_id)
+                    if send_timeout_msg:
+                        timeout_msg = bot.send_message(
+                            chat_id,
+                            "<b>⏰ Session Timed Out!</b>\n\nThe payment QR code has been deleted for security. Please use /start to generate a new one.",
+                            parse_mode="HTML"
+                        )
+                        track_msg(chat_id, timeout_msg.message_id)
                 except Exception as e:
                     logging.debug(f"auto-delete skip ({chat_id},{message_id}): {type(e).__name__}")
         except Exception as e:
@@ -424,6 +432,7 @@ def _auto_delete_cleanup_loop():
 _auto_delete_thread = threading.Thread(target=_auto_delete_cleanup_loop, daemon=True)
 _auto_delete_thread.start()
 logging.info("🧹 Auto-delete queue thread started.")
+verif.schedule_auto_delete = schedule_auto_delete
 
 # Notify Admin about MongoDB status on startup (SAFE: never include Mongo URI in messages)
 def notify_mongo_status():
@@ -506,24 +515,7 @@ def clear_all_user_msgs(chat_id):
         user_all_messages[chat_id_str] = []
 
 def delete_message_after_delay(chat_id, message_id, delay=300, send_timeout_msg=False):
-    def delete():
-        try:
-            bot.delete_message(chat_id, message_id)
-            logging.info(f"Successfully deleted message {message_id} in {chat_id}")
-            if send_timeout_msg:
-                tm = bot.send_message(
-                    chat_id,
-                    "<b>⏰ Session Timed Out!</b>\n\nThe payment QR code has been deleted for security. Please use /start to generate a new one.",
-                    parse_mode="HTML"
-                )
-                track_msg(chat_id, tm.message_id)
-        except Exception as e:
-            logging.warning(f"Failed to delete message {message_id} in {chat_id}: {e}")
-            
-    # Start timer
-    timer = threading.Timer(delay, delete)
-    timer.daemon = True # Ensure thread doesn't block exit
-    timer.start()
+    schedule_auto_delete(chat_id, message_id, delay, send_timeout_msg=send_timeout_msg)
     logging.info(f"Scheduled deletion for message {message_id} in {chat_id} after {delay} seconds")
 
 # ========== BOT-TOKEN MEDIA VALIDATION HELPERS ==========
@@ -1350,6 +1342,13 @@ def handle_plan_selection(call):
 _AUTOPAY_PROCESSED = set()   # delivered order_ids (double-delivery guard)
 _AUTOPAY_LOCK = threading.Lock()
 _autopay_awaiting_proof = {}  # user_id -> {plan_type, plan_name, amount, order_number, utr}
+_AUTOPAY_POLL_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="autopay-poll")
+
+# Gateway ke Free plan me sirf 1,000 API requests/month milti hain. Isliye status
+# polling ab adaptive (backoff) hai — shuru me tez (payment jaldi detect ho), phir
+# dheemi. Isse ek order par ~66 ke bajaye sirf ~8 status calls lagti hain (~88% kam).
+# (User chaahe to "✅ Check Payment" button se turant manual check kar sakta hai.)
+_AUTOPAY_POLL_SCHEDULE = [5, 10, 20, 30, 45, 60, 60, 60]  # seconds; total ~4.8 min
 
 def _autopay_base_url():
     base = str(settings.get('autopay_base_url') or "https://gateway.anujbots.in/").strip()
@@ -1544,31 +1543,35 @@ def _autopay_paid_await_proof(chat_id, user_id, order_id, verify_data, plan_type
     except Exception as e:
         logging.error(f"autopay await proof error: {type(e).__name__}: {e}")
 
+def _autopay_handle_status(chat_id, user_id, order_id, data, plan_type, order_num):
+    """Ek status response handle karo. True = PAID/EXPIRED (ab polling band kar sakte hain)."""
+    status = str(data.get('status', '')).upper()
+    if status == 'PAID':
+        with _AUTOPAY_LOCK:
+            if order_id in _AUTOPAY_PROCESSED:
+                return True
+            _AUTOPAY_PROCESSED.add(order_id)
+        _autopay_paid_await_proof(chat_id, user_id, order_id, data, plan_type, order_num)
+        return True
+    if status == 'EXPIRED':
+        _autopay_expire(chat_id, user_id, order_id, order_num)
+        return True
+    return False
+
 def _autopay_poll_worker(chat_id, user_id, order_id, plan_type, order_num):
-    """Har 5 second autoverify.php poll karo — PAID par deliver, EXPIRED par stop (max ~5 min)."""
-    waited = 0
-    max_seconds = 330
-    while waited < max_seconds:
-        time.sleep(5)
-        waited += 5
+    """Adaptive backoff se autoverify.php poll karo (gateway quota bachane ke liye).
+    Pehle tez check, phir dheema — total ~8 API calls (pehle ~66 thi)."""
+    for delay in _AUTOPAY_POLL_SCHEDULE:
+        time.sleep(delay)
         pend = pending_verifications.get(str(user_id))
         if not pend or pend.get('order_id') != order_id:
             return  # user ne cancel kiya / naya order banaya
         data = _autopay_check_status(order_id)
         if not data:
             continue
-        status = str(data.get('status', '')).upper()
-        if status == 'PAID':
-            with _AUTOPAY_LOCK:
-                if order_id in _AUTOPAY_PROCESSED:
-                    return
-                _AUTOPAY_PROCESSED.add(order_id)
-            _autopay_paid_await_proof(chat_id, user_id, order_id, data, plan_type, order_num)
+        if _autopay_handle_status(chat_id, user_id, order_id, data, plan_type, order_num):
             return
-        if status == 'EXPIRED':
-            _autopay_expire(chat_id, user_id, order_id, order_num)
-            return
-    # 5 min pura — QR expire maano
+    # window pura — QR expire maano
     pend = pending_verifications.get(str(user_id))
     if pend and pend.get('order_id') == order_id:
         _autopay_expire(chat_id, user_id, order_id, order_num)
@@ -1587,7 +1590,31 @@ def _handle_buy_now_autopay(call, plan_type, plan):
     qr_data, err = _autopay_create_qr(amount_val, customer_name=call.from_user.first_name, note=plan.get('name', ''))
     if not qr_data:
         logging.error(f"autopay create_qr failed: {err}")
-        bot.answer_callback_query(call.id, "⚠️ Auto-Pay QR nahi bana — manual payment dikha rahe hain.", show_alert=True)
+        quota_exhausted = "monthly api limit" in str(err).lower() or "monthly limit reached" in str(err).lower()
+        if quota_exhausted:
+            with _AUTOPAY_LOCK:
+                notify_admins = bool(settings.get('autopay_enabled', False))
+                settings['autopay_enabled'] = False
+            if notify_admins:
+                save_settings()
+                for admin_id in settings.get('admin_ids', []):
+                    try:
+                        bot.send_message(
+                            admin_id,
+                            "⚠️ <b>Auto-Pay monthly API limit reached.</b>\n"
+                            "Auto-Pay has been switched OFF to stop repeated failed QR requests. "
+                            "Manual UPI payment is available. Upgrade/reset the gateway plan, then turn Auto-Pay ON again.",
+                            parse_mode="HTML"
+                        )
+                    except Exception as e:
+                        logging.warning(f"Could not notify admin about Auto-Pay quota: {type(e).__name__}: {e}")
+            bot.answer_callback_query(
+                call.id,
+                "⚠️ Gateway ki monthly limit khatam hai. Auto-Pay pause kiya; manual payment dikhayenge.",
+                show_alert=True
+            )
+        else:
+            bot.answer_callback_query(call.id, "⚠️ Auto-Pay QR nahi bana — manual payment dikha rahe hain.", show_alert=True)
         _buy_now_manual(call, plan_type, plan)
         return
 
@@ -1632,8 +1659,9 @@ Exact amount pay karein — payment apne aap verify ho jayega.
 <b>How to pay:</b>
 1. Neeche <b>Pay via PhonePe / Paytm</b> button dabayein, ya QR scan karein
 2. Exact ₹{gw_amount} pay karein
-3. Payment ke baad apna <b>screenshot (PHOTO)</b> bhejein
-4. Proof milne ke baad aapko join link bheja jayega
+3. Pay karne ke baad <b>✅ Check Payment</b> button dabayein (turant verify)
+4. Uske baad apna <b>screenshot (PHOTO)</b> bhejein
+5. Proof milne ke baad aapko join link bheja jayega
 
 ⏳ <i>QR sirf 5 minute ke liye valid hai.</i>
     """
@@ -1645,6 +1673,7 @@ Exact amount pay karein — payment apne aap verify ho jayega.
         keyboard.add(make_button("📲 Pay via PhonePe", url=intent['phonepe']))
     if intent.get('paytm'):
         keyboard.add(make_button("📲 Pay via Paytm", url=intent['paytm']))
+    keyboard.add(make_button("✅ Check Payment", callback_data="autopay_check"))
     keyboard.add(make_button("📥 Download QR", callback_data="qr_save"))
     keyboard.add(make_button("🔙 Back", callback_data=f"plan_{plan_type}"))
 
@@ -1663,9 +1692,38 @@ Exact amount pay karein — payment apne aap verify ho jayega.
 
     bot.answer_callback_query(call.id, "✅ Auto-Pay QR ready! Payment par auto-verify hoga.")
 
-    threading.Thread(target=_autopay_poll_worker,
-                     args=(chat_id, user_id, order_id, plan_type, order_num),
-                     daemon=True).start()
+    _AUTOPAY_POLL_POOL.submit(
+        _autopay_poll_worker, chat_id, user_id, order_id, plan_type, order_num
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "autopay_check")
+def handle_autopay_check(call):
+    """User ne '✅ Check Payment' dabaya → turant ek status check (quota-friendly)."""
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+    pend = pending_verifications.get(str(user_id))
+    if not pend or not pend.get('autopay') or not pend.get('order_id'):
+        bot.answer_callback_query(call.id, "Koi active Auto-Pay order nahi mila.", show_alert=True)
+        return
+    order_id = pend.get('order_id')
+    plan_type = pend.get('plan')
+    order_num = pend.get('order_number', 'N/A')
+
+    data = _autopay_check_status(order_id)
+    if not data:
+        bot.answer_callback_query(call.id, "⚠️ Status check nahi hua, thodi der baad try karein.", show_alert=True)
+        return
+
+    status = str(data.get('status', '')).upper()
+    if status == 'PAID':
+        _autopay_handle_status(chat_id, user_id, order_id, data, plan_type, order_num)
+        bot.answer_callback_query(call.id, "✅ Payment mil gayi! Ab apna screenshot (PHOTO) bhejein.", show_alert=True)
+    elif status == 'EXPIRED':
+        _autopay_handle_status(chat_id, user_id, order_id, data, plan_type, order_num)
+        bot.answer_callback_query(call.id, "⌛ QR expire ho gaya. Naya QR ke liye plan dobara select karein.", show_alert=True)
+    else:
+        bot.answer_callback_query(call.id, "⏳ Abhi payment nahi aayi. Pay karne ke baad dobara check karein.", show_alert=True)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('buy_'))
@@ -2615,8 +2673,6 @@ def handle_admin_callbacks(call):
         kb.add(
             types.InlineKeyboardButton(f"🔐 Join-Request: {'ON' if settings.get('join_request_mode') else 'OFF'}", callback_data="mode_toggle_join"),
             types.InlineKeyboardButton(f"🧾 Proof Status: {'ON' if settings.get('payment_proof_status') else 'OFF'}", callback_data="mode_toggle_proof"),
-            types.InlineKeyboardButton(f"🛡️ Force Join: {'ON' if settings.get('force_join_status') else 'OFF'}", callback_data="mode_toggle_force"),
-            types.InlineKeyboardButton(f"🤖 Auto-Accept: {'ON' if settings.get('auto_accept_requests') else 'OFF'}", callback_data="mode_toggle_auto"),
             types.InlineKeyboardButton(f"🆘 Support Button: {'ON' if settings.get('support_status', True) else 'OFF'}", callback_data="mode_toggle_support"),
             types.InlineKeyboardButton(f"🧩 Multi-Button Layout: {'ON' if settings.get('multi_button_mode') else 'OFF'}", callback_data="mode_toggle_btnlayout"),
             types.InlineKeyboardButton(f"🔒 Save/Forward Restriction: {'ON' if settings.get('save_restriction', True) else 'OFF'}", callback_data="mode_toggle_saverestrict"),
@@ -2638,7 +2694,7 @@ def handle_admin_callbacks(call):
 
     elif data.startswith("mode_toggle_"):
         mode = data.replace("mode_toggle_", "")
-        key = {"join": "join_request_mode", "proof": "payment_proof_status", "force": "force_join_status", "auto": "auto_accept_requests", "support": "support_status", "btnlayout": "multi_button_mode", "saverestrict": "save_restriction", "autopay": "autopay_enabled"}.get(mode)
+        key = {"join": "join_request_mode", "proof": "payment_proof_status", "support": "support_status", "btnlayout": "multi_button_mode", "saverestrict": "save_restriction", "autopay": "autopay_enabled"}.get(mode)
         if key:
             _mode_defaults = {"support_status": True, "save_restriction": True}
             settings[key] = not settings.get(key, _mode_defaults.get(key, False))
@@ -3191,8 +3247,6 @@ def handle_settings(message):
 <b>🧾 Proof Channel ID:</b> <code>{settings.get('proof_channel_id', 'Not Set')}</code>
 <b>🧾 Proof Channel Link:</b> {settings.get('payment_proof_link', 'Not Set')}
 <b>🧾 Proof Status:</b> {'ON' if settings.get('payment_proof_status', False) else 'OFF'}
-<b>🛡️ Force Join:</b> {'ON' if settings.get('force_join_status', True) else 'OFF'}
-<b>🤖 Auto-Accept:</b> {'ON' if settings.get('auto_accept_requests', False) else 'OFF'}
 <b>🔐 Join-Request Mode:</b> {'ON (admin approve)' if settings.get('join_request_mode', False) else 'OFF (direct link)'}
 
 <b>📞 Support:</b>
@@ -3766,9 +3820,7 @@ def handle_join_request_toggle(message):
     bot.reply_to(message, txt, parse_mode="HTML")
 
 def handle_chat_join_request(request):
-    """User ne approval-link se join request bheja.
-    - Auto-Accept ON  → turant auto-approve (admin ko manual button NAHI aayega).
-    - Auto-Accept OFF → admins ko Approve/Decline buttons bhejo."""
+    """User ne approval-link se join request bheja → admins ko Approve/Decline buttons bhejo."""
     try:
         chat_id = request.chat.id
         chat_title = getattr(request.chat, 'title', str(chat_id))
@@ -3781,8 +3833,6 @@ def handle_chat_join_request(request):
         except Exception:
             invite_url = ""
 
-        auto_accept = bool(settings.get('auto_accept_requests', False))
-
         record = {
             'user_id': str(user_id),
             'chat_id': str(chat_id),
@@ -3790,25 +3840,24 @@ def handle_chat_join_request(request):
             'username': getattr(user, 'username', '') or '',
             'first_name': getattr(user, 'first_name', '') or '',
             'invite_link': invite_url,
-            'status': 'approved' if auto_accept else 'pending',
+            'status': 'pending',
             'time': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         }
-
-        # ---- AUTO-ACCEPT: turant approve karo, manual button bilkul mat bhejo ----
-        if auto_accept:
-            try:
-                bot.approve_chat_join_request(chat_id, user_id)
-                logging.info(f"Auto-accepted join request: user {user_id} -> chat {chat_id}")
-            except Exception as e:
-                # Auto-approve fail hua (rate-limit / permission) → manual fallback
-                logging.error(f"Auto-accept failed for user {user_id} in {chat_id}: {e}")
-                record['status'] = 'pending'
-                auto_accept = False
 
         # Track (dedupe by user+chat, keep newest) — mutate the SAME list object
         # that config holds so persistence stays consistent.
         jr = config.join_requests
         if isinstance(jr, list):
+            duplicate_pending = any(
+                isinstance(r, dict)
+                and str(r.get('user_id')) == str(user_id)
+                and str(r.get('chat_id')) == str(chat_id)
+                and r.get('status', 'pending') == 'pending'
+                for r in jr
+            )
+            if duplicate_pending:
+                logging.info("Duplicate pending join request suppressed for user %s in channel %s", user_id, chat_id)
+                return
             jr[:] = [r for r in jr if not (
                 isinstance(r, dict)
                 and str(r.get('user_id')) == str(user_id)
@@ -3816,10 +3865,6 @@ def handle_chat_join_request(request):
             )]
             jr.append(record)
             config.save_join_requests()
-
-        # Auto-accept ho gaya → admin ko koi manual button nahi bhejna
-        if auto_accept:
-            return
 
         kb = types.InlineKeyboardMarkup(row_width=2)
         kb.add(
@@ -3839,7 +3884,7 @@ def handle_chat_join_request(request):
             try:
                 bot.send_message(admin, admin_text, reply_markup=kb, parse_mode="HTML")
             except Exception as e:
-                logging.warning(f"Could not notify admin {admin} about join request: {type(e).__name__}")
+                logging.warning(f"Could not notify admin {admin} about join request: {type(e).__name__}: {e}")
     except Exception as e:
         logging.error(f"chat_join_request handler error: {e}")
 

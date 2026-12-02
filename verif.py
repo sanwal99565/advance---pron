@@ -2,6 +2,7 @@ import telebot
 from telebot import types
 import time
 import threading
+import queue
 import random
 from datetime import datetime, timedelta
 import logging
@@ -96,6 +97,14 @@ class VerificationSystem:
     def __init__(self, bot):
         self.bot = bot
         self.pending = pending_verifications
+        self.schedule_auto_delete = None
+        self._purchase_broadcast_queue = queue.Queue()
+        self._purchase_broadcast_thread = threading.Thread(
+            target=self._purchase_broadcast_worker,
+            daemon=True,
+            name="purchase-proof-broadcast"
+        )
+        self._purchase_broadcast_thread.start()
     
     def save_pending(self):
         """Save pending verifications"""
@@ -660,43 +669,60 @@ You'll receive unique join link within few minutes.
         ]
         add_buttons_layout(keyboard, buttons)
 
-        AUTO_DELAY = 12 * 3600  # 12 hours
+        self._purchase_broadcast_queue.put(
+            (caption, keyboard, screenshot_file_id, 12 * 3600)
+        )
+        logger.info(
+            "Purchase proof broadcast queued: recipients=%s",
+            len(users_data)
+        )
 
-        def _worker():
-            sent = 0
-            failed = 0
-            for uid_str in list(users_data.keys()):
-                try:
-                    uid = int(uid_str)
-                    if screenshot_file_id:
-                        m = self.bot.send_photo(
-                            uid,
-                            photo=screenshot_file_id,
-                            caption=caption,
-                            reply_markup=keyboard,
-                            parse_mode="HTML",
-                        )
-                    else:
-                        m = self.bot.send_message(
-                            uid,
-                            caption,
-                            reply_markup=keyboard,
-                            parse_mode="HTML",
-                        )
-                    # Schedule auto-delete after 12h
-                    t = threading.Timer(AUTO_DELAY, lambda c=uid, mid=m.message_id: self._safe_delete(c, mid))
-                    t.daemon = True
-                    t.start()
-                    sent += 1
-                    time.sleep(0.05)
-                except Exception as e:
-                    failed += 1
-                    err = str(e).lower()
-                    if "forbidden" in err or "blocked" in err or "deactivated" in err:
-                        users_data.pop(uid_str, None)
-            logger.info(f"Purchase proof broadcast done: sent={sent}, failed={failed}")
+    def _purchase_broadcast_worker(self):
+        """Process proof broadcasts serially on one persistent worker thread."""
+        while True:
+            caption, keyboard, screenshot_file_id, auto_delay = self._purchase_broadcast_queue.get()
+            try:
+                self._send_purchase_proof_broadcast(
+                    caption, keyboard, screenshot_file_id, auto_delay
+                )
+            except Exception:
+                logger.exception("Purchase proof broadcast worker failed")
+            finally:
+                self._purchase_broadcast_queue.task_done()
 
-        threading.Thread(target=_worker, daemon=True).start()
+    def _send_purchase_proof_broadcast(self, caption, keyboard, screenshot_file_id, auto_delay):
+        sent = 0
+        failed = 0
+        for uid_str in list(users_data.keys()):
+            try:
+                uid = int(uid_str)
+                if screenshot_file_id:
+                    message = self.bot.send_photo(
+                        uid,
+                        photo=screenshot_file_id,
+                        caption=caption,
+                        reply_markup=keyboard,
+                        parse_mode="HTML",
+                    )
+                else:
+                    message = self.bot.send_message(
+                        uid,
+                        caption,
+                        reply_markup=keyboard,
+                        parse_mode="HTML",
+                    )
+                if callable(self.schedule_auto_delete):
+                    self.schedule_auto_delete(uid, message.message_id, auto_delay)
+                else:
+                    logger.error("Purchase proof auto-delete scheduler is not configured")
+                sent += 1
+                time.sleep(0.05)
+            except Exception as e:
+                failed += 1
+                err = str(e).lower()
+                if "forbidden" in err or "blocked" in err or "deactivated" in err:
+                    users_data.pop(uid_str, None)
+        logger.info("Purchase proof broadcast done: sent=%s, failed=%s", sent, failed)
 
     @staticmethod
     def _html_escape(s):
